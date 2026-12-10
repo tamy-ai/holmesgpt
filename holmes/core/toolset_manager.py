@@ -2,6 +2,7 @@ import concurrent.futures
 import json
 import logging
 import os
+import threading
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, List, Optional, Union
@@ -263,6 +264,27 @@ class ToolsetManager:
         paths = list(self.custom_toolsets or []) + list(self.custom_toolsets_from_cli or [])
         return tuple(compute_file_hash(str(path)) for path in paths)
 
+    _inflight_checks: dict[str, concurrent.futures.Future] = {}
+    _inflight_lock = threading.Lock()
+
+    @classmethod
+    def _previous_check_still_running(cls, name: str) -> bool:
+        with cls._inflight_lock:
+            future = cls._inflight_checks.get(name)
+            return future is not None and not future.done()
+
+    @classmethod
+    def _track_check(cls, name: str, future: concurrent.futures.Future) -> None:
+        with cls._inflight_lock:
+            cls._inflight_checks[name] = future
+
+        def forget(done: concurrent.futures.Future) -> None:
+            with cls._inflight_lock:
+                if cls._inflight_checks.get(name) is done:
+                    del cls._inflight_checks[name]
+
+        future.add_done_callback(forget)
+
     @classmethod
     def check_toolset_prerequisites(
         cls,
@@ -293,6 +315,37 @@ class ToolsetManager:
         if not toolsets:
             return
 
+        # A toolset whose previous check is still running is hung (a worker cannot be
+        # interrupted, see the note above). Starting another check would abandon one more
+        # thread per refresh until the process cannot start any (holmes, 42 days up). Refresh
+        # builds fresh Toolset objects every time, so the in-flight check is tracked by name.
+        runnable: list[Toolset] = []
+        for toolset in toolsets:
+            if cls._previous_check_still_running(toolset.name):
+                toolset.status = ToolsetStatusEnum.FAILED
+                toolset.error = (
+                    "A previous prerequisite check is still running (datasource not answering); "
+                    "not starting another until it returns."
+                )
+                logging.warning(
+                    "Toolset %s: previous prerequisite check is still running, skipping this one",
+                    toolset.name,
+                )
+                if on_event is not None:
+                    on_event(
+                        StatusEvent(
+                            kind=StatusEventKind.TOOLSET_READY,
+                            name=toolset.name,
+                            status=ToolsetStatus.FAILED,
+                            error=toolset.error,
+                        )
+                    )
+            else:
+                runnable.append(toolset)
+        toolsets = runnable
+        if not toolsets:
+            return
+
         # Size the pool to the batch so no toolset has to wait in the queue.
         # A queued toolset would inherit whatever time is left on the deadline
         # and could be reported as "timed out" without ever having run.
@@ -308,7 +361,9 @@ class ToolsetManager:
             for toolset in toolsets:
                 if on_event is not None:
                     on_event(StatusEvent(kind=StatusEventKind.TOOLSET_CHECKING, name=toolset.name))
-                future_to_toolset[executor.submit(toolset.check_prerequisites, silent)] = toolset
+                future = executor.submit(toolset.check_prerequisites, silent)
+                cls._track_check(toolset.name, future)
+                future_to_toolset[future] = toolset
 
             # Single deadline shared across the batch. With max_workers ==
             # len(toolsets) every check starts immediately, so this functions
