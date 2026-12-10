@@ -6,7 +6,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from tamy.observability import init_error_reporting
+from tamy.observability import before_send, init_error_reporting
 
 GLITCHTIP_DSN = "https://abc@glitchtip-production-8e27.up.railway.app/3"
 
@@ -59,3 +59,53 @@ def test_a_sentry_io_dsn_never_starts_the_sdk(dsn: str) -> None:
 
 def test_no_dsn_starts_nothing() -> None:
     assert not _start({}).called
+
+
+def _event(message: str, logger_name: str = "slack_bolt.App") -> dict:
+    return {
+        "logger": logger_name,
+        "logentry": {"message": message, "formatted": message},
+        "message": message,
+    }
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "on_error invoked (session id: fa9d29e0-c291-4840-81be-cee4e17ab855, "
+        "error: BrokenPipeError, message: [Errno 32] Broken pipe)",
+        "Failed to check the state of sock (session id: 476b5ab1-c949-4860-a832-0b7130f30f3a, "
+        "error: BrokenPipeError, message: [Errno 32] Broken pipe)",
+    ],
+)
+def test_socket_mode_reconnects_group_into_one_issue_whatever_the_session_id(
+    message: str,
+) -> None:
+    other = message.replace(
+        "476b5ab1-c949-4860-a832-0b7130f30f3a", "11111111-2222-3333-4444-555555555555"
+    )
+    other = other.replace(
+        "fa9d29e0-c291-4840-81be-cee4e17ab855", "11111111-2222-3333-4444-555555555555"
+    )
+
+    first = before_send(_event(message), {})
+    second = before_send(_event(other), {})
+
+    assert first["fingerprint"] == second["fingerprint"]
+    assert first["logentry"]["formatted"] == second["logentry"]["formatted"]
+    assert "session id" not in first["logentry"]["formatted"]
+    assert "BrokenPipeError" in first["logentry"]["formatted"]
+
+
+def test_other_events_are_left_alone() -> None:
+    event = _event("Ticket creation failed", logger_name="tamy.slack_bot.bot")
+
+    assert before_send(event, {}) == _event(
+        "Ticket creation failed", logger_name="tamy.slack_bot.bot"
+    )
+
+
+def test_the_sdk_is_started_with_the_grouping_hook() -> None:
+    kwargs = _start({"SENTRY_DSN": GLITCHTIP_DSN}).call_args.kwargs
+
+    assert kwargs["before_send"] is before_send
